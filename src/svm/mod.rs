@@ -1,6 +1,13 @@
-//! AMD-V (SVM) hypervisor initialization, virtual machine setup, and exit loop.
+//! AMD-V (SVM) hypervisor initialization, virtual machine setup, pass-through
+//! mode, single-core NPT CoW snapshotting, and exit loop.
 
+pub mod ap_trampoline;
+pub mod fuzzer;
+pub mod lapic;
 pub mod paging;
+pub mod passthrough;
+pub mod snapshot;
+pub mod static_snapshot;
 pub mod vmcb;
 pub mod vmrun;
 
@@ -14,7 +21,7 @@ use crate::utils::{PhysMemory, phys_as_mut, phys_as_ref};
 use paging::{PTE_PRESENT, PTE_USER, PTE_WRITABLE, PagingError, map_4k};
 use vmcb::{
     DEFAULT_G_PAT, GuestRegisters, MSR_VM_CR, MSR_VM_HSAVE_PA, VM_CR_SVMDIS, Vmcb, VmcbSeg,
-    exit_code, intercept_exception, intercept1, intercept2,
+    XSaveArea, exit_code, intercept_exception, intercept1, intercept2,
 };
 
 /// Default guest virtual address for the 4 KiB guest code page.
@@ -200,6 +207,12 @@ impl Hypervisor {
         let code_pa = mem.allocate_zeroed_frame().ok_or(SvmError::OutOfMemory)?;
         let data_pa = mem.allocate_zeroed_frame().ok_or(SvmError::OutOfMemory)?;
         let stack_pa = mem.allocate_zeroed_frame().ok_or(SvmError::OutOfMemory)?;
+        let guest_xsave_pa = mem.allocate_zeroed_frame().ok_or(SvmError::OutOfMemory)?;
+        let host_xsave_pa = mem.allocate_zeroed_frame().ok_or(SvmError::OutOfMemory)?;
+        unsafe {
+            *phys_as_mut::<XSaveArea>(mem, guest_xsave_pa) = XSaveArea::new_initial();
+            *phys_as_mut::<XSaveArea>(mem, host_xsave_pa) = XSaveArea::new_initial();
+        }
 
         // Record guest page-table frames so NPT setup can identity-map them.
         let mut guest_pt_frames = [PhysAddr::zero(); 16];
@@ -298,6 +311,8 @@ impl Hypervisor {
             code_pa,
             data_pa,
             stack_pa,
+            guest_xsave_pa,
+            host_xsave_pa,
             regs: GuestRegisters::default(),
             has_run: false,
         })
@@ -447,6 +462,8 @@ pub struct Vm {
     code_pa: PhysAddr,
     data_pa: PhysAddr,
     stack_pa: PhysAddr,
+    guest_xsave_pa: PhysAddr,
+    host_xsave_pa: PhysAddr,
     regs: GuestRegisters,
     has_run: bool,
 }
@@ -486,6 +503,14 @@ impl Vm {
 
     pub fn regs_mut(&mut self) -> &mut GuestRegisters {
         &mut self.regs
+    }
+
+    pub fn guest_xsave<'a>(&self, mem: &'a impl PhysMemory) -> &'a XSaveArea {
+        unsafe { phys_as_ref::<XSaveArea>(mem, self.guest_xsave_pa) }
+    }
+
+    pub fn guest_xsave_mut<'a>(&mut self, mem: &'a impl PhysMemory) -> &'a mut XSaveArea {
+        unsafe { phys_as_mut::<XSaveArea>(mem, self.guest_xsave_pa) }
     }
 
     /// Borrow the guest VMCB immutably.
@@ -546,13 +571,70 @@ impl Vm {
         }
     }
 
+    /// Execute the guest until the next `#VMEXIT`, preserving full FPU/SSE/AVX
+    /// state across the world switch and honoring caller-set `tlb_control`
+    /// (such as ASID flushes requested by `SnapshotEngine`).
+    pub fn run_once_with_fpu(
+        &mut self,
+        hv: &Hypervisor,
+        mem: &impl PhysMemory,
+        use_xsave: bool,
+    ) -> VmExitInfo {
+        {
+            let vmcb = self.vmcb_mut(mem);
+            vmcb.control.vmcb_clean = 0;
+            if !self.has_run && vmcb.control.tlb_control == 0 {
+                vmcb.control.tlb_control = 1;
+            }
+        }
+
+        let flags = if use_xsave {
+            vmrun::vmrun_flags::USE_XSAVE
+        } else {
+            0
+        };
+
+        let guest_xsave_ptr = mem.phys_to_virt(self.guest_xsave_pa).as_mut_ptr::<XSaveArea>();
+        let host_xsave_ptr = mem.phys_to_virt(self.host_xsave_pa).as_mut_ptr::<XSaveArea>();
+
+        // SAFETY: `Hypervisor::new` enabled `EFER.SVME` and `VM_HSAVE_PA`;
+        // `guest_xsave_ptr` and `host_xsave_ptr` are 4 KiB-aligned `XSaveArea` frames.
+        unsafe {
+            vmrun::svm_vmrun_xsave(
+                self.guest_vmcb_pa.as_u64(),
+                hv.host_vmcb_pa().as_u64(),
+                &mut self.regs as *mut GuestRegisters,
+                guest_xsave_ptr,
+                host_xsave_ptr,
+                flags,
+            );
+        }
+        self.has_run = true;
+
+        // Clear one-shot tlb_control after hardware consumed it.
+        self.vmcb_mut(mem).control.tlb_control = 0;
+
+        let vmcb = self.vmcb(mem);
+        VmExitInfo {
+            exit_code: vmcb.control.exit_code,
+            exit_info_1: vmcb.control.exit_info_1,
+            exit_info_2: vmcb.control.exit_info_2,
+            exit_int_info: vmcb.control.exit_int_info,
+            nrip: vmcb.control.nrip,
+            rip: vmcb.save.rip,
+            rax: vmcb.save.rax,
+        }
+    }
+
     /// Execute the guest until the next `#VMEXIT`.
     pub fn run_once(&mut self, hv: &Hypervisor, mem: &impl PhysMemory) -> VmExitInfo {
         {
             let vmcb = self.vmcb_mut(mem);
             vmcb.control.vmcb_clean = 0;
-            // Flush TLB on the first run; subsequent runs reuse the guest ASID.
-            vmcb.control.tlb_control = if self.has_run { 0 } else { 1 };
+            // Flush TLB on the first run; preserve explicit TLB flush requests from snapshot restores.
+            if !self.has_run && vmcb.control.tlb_control == 0 {
+                vmcb.control.tlb_control = 1;
+            }
         }
 
         // SAFETY: `Hypervisor::new` enabled `EFER.SVME` and configured `VM_HSAVE_PA`;
@@ -565,6 +647,7 @@ impl Vm {
             );
         }
         self.has_run = true;
+        self.vmcb_mut(mem).control.tlb_control = 0;
 
         let vmcb = self.vmcb(mem);
         VmExitInfo {
@@ -576,6 +659,57 @@ impl Vm {
             rip: vmcb.save.rip,
             rax: vmcb.save.rax,
         }
+    }
+
+    /// Run the guest in a VM-Exit dispatch loop with full FPU/SSE/AVX
+    /// preservation and `&mut M` access (for NPT CoW snapshotting).
+    pub fn run_with_fpu<M, F>(
+        &mut self,
+        hv: &Hypervisor,
+        mem: &mut M,
+        use_xsave: bool,
+        max_exits: usize,
+        mut on_exit: F,
+    ) -> Result<VmRunSummary, SvmError>
+    where
+        M: PhysMemory,
+        F: FnMut(&mut Vm, &Hypervisor, &mut M, VmExitInfo) -> Result<VmExitAction, SvmError>,
+    {
+        const MAX_HOST_INTR_EXITS: usize = 10_000;
+        let mut handled_exits = 0usize;
+        let mut host_intr_exits = 0usize;
+
+        while handled_exits < max_exits {
+            let exit = self.run_once_with_fpu(hv, mem, use_xsave);
+
+            if exit.exit_code == exit_code::INVALID {
+                return Err(SvmError::InvalidVmcbState);
+            }
+
+            if exit.exit_code == exit_code::INTR {
+                host_intr_exits += 1;
+                if host_intr_exits > MAX_HOST_INTR_EXITS {
+                    return Err(SvmError::MaxExitsExceeded);
+                }
+                continue;
+            }
+
+            handled_exits += 1;
+            match on_exit(self, hv, mem, exit)? {
+                VmExitAction::Continue => continue,
+                VmExitAction::Halt => {
+                    let vmcb = self.vmcb(mem);
+                    return Ok(VmRunSummary {
+                        handled_exits,
+                        host_intr_exits,
+                        final_rip: vmcb.save.rip,
+                        final_rax: vmcb.save.rax,
+                    });
+                }
+            }
+        }
+
+        Err(SvmError::MaxExitsExceeded)
     }
 
     /// Run the guest in a VM-Exit dispatch loop until `on_exit` returns
