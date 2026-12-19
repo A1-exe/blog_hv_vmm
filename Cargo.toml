@@ -4,3 +4,5 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+raw-cpuid = "11.6.0"
+x86_64 = "0.15.2"
