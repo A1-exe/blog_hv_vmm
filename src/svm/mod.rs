@@ -2,11 +2,18 @@
 //! mode, single-core NPT CoW snapshotting, and exit loop.
 
 pub mod ap_trampoline;
+pub mod corpus;
+pub mod exceptions;
+pub mod fatal;
 pub mod fuzzer;
 pub mod lapic;
+pub mod live_registers;
+pub mod mutator;
 pub mod paging;
 pub mod passthrough;
 pub mod snapshot;
+pub mod preload;
+pub mod records;
 pub mod static_snapshot;
 pub mod vmcb;
 pub mod vmrun;

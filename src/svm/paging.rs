@@ -659,52 +659,25 @@ pub fn write_protect_all_leaves(mem: &impl PhysMemory, pml4_pa: PhysAddr) -> usi
     count
 }
 
-/// Restore `PTE_WRITABLE` on every mapped leaf entry inside the 1 GiB-aligned
-/// physical address range `[start_gb * 1GiB .. end_gb * 1GiB)` (for example,
-/// keeping the 32-bit PCI/APIC/VGA/HPET MMIO hole `[2 GiB .. 4 GiB)` directly
-/// writable during live OS Copy-on-Write snapshots so LAPIC EOI/timer writes
-/// are never redirected to RAM scratch frames).
-pub fn make_gb_range_writable(
-    mem: &impl PhysMemory,
-    pml4_pa: PhysAddr,
-    start_gb: usize,
-    end_gb: usize,
-) {
-    let pml4 = unsafe { phys_as_ref::<RawPageTable>(mem, pml4_pa) };
-    let pml4_e = pml4.entries[0];
-    if (pml4_e & PTE_PRESENT) == 0 {
-        return;
-    }
-    let pdpt_pa = PhysAddr::new(pml4_e & ADDR_MASK_4K);
-    let pdpt = unsafe { phys_as_mut::<RawPageTable>(mem, pdpt_pa) };
-    for pdpt_idx in start_gb..end_gb.min(512) {
-        let pdpt_e = &mut pdpt.entries[pdpt_idx];
-        if (*pdpt_e & PTE_PRESENT) == 0 {
-            continue;
-        }
-        if (*pdpt_e & PTE_HUGE) != 0 {
-            *pdpt_e |= PTE_WRITABLE;
-            continue;
-        }
-        let pd_pa = PhysAddr::new(*pdpt_e & ADDR_MASK_4K);
-        let pd = unsafe { phys_as_mut::<RawPageTable>(mem, pd_pa) };
-        for pd_e in &mut pd.entries {
-            if (*pd_e & PTE_PRESENT) == 0 {
+/// Count writable leaf entries. An isolated fuzz worker must have none between
+/// iterations; any other result means a reset missed a dirty page.
+pub fn count_writable_leaves(mem: &impl PhysMemory, pml4_pa: PhysAddr) -> usize {
+    fn walk(mem: &impl PhysMemory, table: PhysAddr, level: u8) -> usize {
+        let entries = unsafe { &phys_as_ref::<RawPageTable>(mem, table).entries };
+        let mut count = 0;
+        for &e in entries {
+            if (e & PTE_PRESENT) == 0 {
                 continue;
             }
-            if (*pd_e & PTE_HUGE) != 0 {
-                *pd_e |= PTE_WRITABLE;
-                continue;
-            }
-            let pt_pa = PhysAddr::new(*pd_e & ADDR_MASK_4K);
-            let pt = unsafe { phys_as_mut::<RawPageTable>(mem, pt_pa) };
-            for pt_e in &mut pt.entries {
-                if (*pt_e & PTE_PRESENT) != 0 {
-                    *pt_e |= PTE_WRITABLE;
-                }
+            if level == 1 || (e & PTE_HUGE) != 0 {
+                count += usize::from((e & PTE_WRITABLE) != 0);
+            } else {
+                count += walk(mem, PhysAddr::new(e & ADDR_MASK_4K), level - 1);
             }
         }
+        count
     }
+    walk(mem, pml4_pa, 4)
 }
 
 /// Look up an address in a single 4-level page table (either guest paging or NPT).

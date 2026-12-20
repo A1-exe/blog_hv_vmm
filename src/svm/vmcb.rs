@@ -15,6 +15,8 @@ pub const APIC_BASE_X2APIC: u64 = 1 << 10;
 pub const APIC_BASE_ENABLE: u64 = 1 << 11;
 /// MSR address for `IA32_X2APIC_ICR` (64-bit Interrupt Command Register in x2APIC mode).
 pub const MSR_X2APIC_ICR: u32 = 0x0000_0830;
+/// First x2APIC MSR. Register `offset` of the xAPIC page is MSR `base + offset / 16`.
+pub const MSR_X2APIC_BASE: u32 = 0x0000_0800;
 /// Default xAPIC MMIO physical base address (`0xFEE0_0000`).
 pub const LAPIC_DEFAULT_BASE: u64 = 0xFEE0_0000;
 /// xAPIC MMIO register offset for Local APIC ID.
@@ -23,6 +25,20 @@ pub const LAPIC_ID_OFFSET: u64 = 0x020;
 pub const LAPIC_ICR_LOW_OFFSET: u64 = 0x300;
 /// xAPIC MMIO register offset for Interrupt Command Register (high 32 bits).
 pub const LAPIC_ICR_HIGH_OFFSET: u64 = 0x310;
+/// MSR address for `IA32_TIME_STAMP_COUNTER`.
+pub const MSR_TSC: u32 = 0x0000_0010;
+/// MSR address for `IA32_SPEC_CTRL` (speculation controls).
+pub const MSR_SPEC_CTRL: u32 = 0x0000_0048;
+/// MSR address for `IA32_PRED_CMD` (write-only prediction barrier).
+pub const MSR_PRED_CMD: u32 = 0x0000_0049;
+/// MSR address for `IA32_FLUSH_CMD` (write-only L1D flush).
+pub const MSR_FLUSH_CMD: u32 = 0x0000_010B;
+/// MSR addresses for `IA32_SYSENTER_CS`, `_ESP`, and `_EIP`.
+pub const MSR_SYSENTER_CS: u32 = 0x0000_0174;
+pub const MSR_SYSENTER_ESP: u32 = 0x0000_0175;
+pub const MSR_SYSENTER_EIP: u32 = 0x0000_0176;
+/// MSR address for `TSC_AUX` (returned by `RDTSCP` and `RDPID`).
+pub const MSR_TSC_AUX: u32 = 0xC000_0103;
 /// MSR address for `IA32_PAT`.
 pub const MSR_PAT: u32 = 0x0000_0277;
 /// MSR address for `IA32_EFER`.
@@ -75,7 +91,9 @@ pub mod intercept1 {
     pub const INIT: u32 = 1 << 3;
     pub const VINTR: u32 = 1 << 4;
     pub const RDTSC: u32 = 1 << 14;
+    pub const RDPMC: u32 = 1 << 15;
     pub const CPUID: u32 = 1 << 18;
+    pub const INVD: u32 = 1 << 22;
     pub const PAUSE: u32 = 1 << 23;
     pub const HLT: u32 = 1 << 24;
     pub const IOIO_PROT: u32 = 1 << 27;
@@ -95,6 +113,18 @@ pub mod intercept2 {
     pub const SKINIT: u32 = 1 << 6;
     pub const RDTSCP: u32 = 1 << 7;
     pub const WBINVD: u32 = 1 << 9;
+    pub const MONITOR: u32 = 1 << 10;
+    pub const MWAIT: u32 = 1 << 11;
+    pub const MWAIT_ARMED: u32 = 1 << 12;
+    pub const XSETBV: u32 = 1 << 13;
+}
+
+/// Virtual interrupt control bits (`VMCB` offset `0x060`).
+pub mod v_intr {
+    /// Bits `3:0` of `V_TPR` hold the guest's virtual `CR8`.
+    pub const TPR_MASK: u64 = 0x0F;
+    /// Virtualize `CR8` and `RFLAGS.IF` so the guest cannot change the host's.
+    pub const INTR_MASKING: u64 = 1 << 24;
 }
 
 /// Exception intercept bits (`VMCB` offset `0x008`).
@@ -126,6 +156,7 @@ pub mod exit_code {
     pub const VINTR: u64 = 0x064;
     pub const RDTSC: u64 = 0x06E;
     pub const CPUID: u64 = 0x072;
+    pub const INVD: u64 = 0x076;
     pub const PAUSE: u64 = 0x077;
     pub const HLT: u64 = 0x078;
     pub const IOIO: u64 = 0x07B;
@@ -138,6 +169,10 @@ pub mod exit_code {
     pub const STGI: u64 = 0x084;
     pub const CLGI: u64 = 0x085;
     pub const SKINIT: u64 = 0x086;
+    pub const WBINVD: u64 = 0x089;
+    pub const MONITOR: u64 = 0x08A;
+    pub const MWAIT: u64 = 0x08B;
+    pub const MWAIT_ARMED: u64 = 0x08C;
     pub const NPF: u64 = 0x400;
     pub const INVALID: u64 = u64::MAX; // -1
 }
@@ -161,6 +196,7 @@ pub mod event_inj {
     pub const ERROR_CODE_VALID: u64 = 1 << 11;
     pub const TYPE_NMI: u64 = 2 << 8;
     pub const TYPE_EXCEPTION: u64 = 3 << 8;
+    pub const TYPE_SOFTWARE: u64 = 4 << 8;
 
     /// Inject a hardware Non-Maskable Interrupt (`NMI`, vector 2).
     pub const NMI: u64 = VALID | TYPE_NMI | 2;
@@ -173,6 +209,25 @@ pub mod event_inj {
     /// Inject an architectural exception with a 32-bit error code (e.g., `#GP` = 13).
     pub const fn exception_with_error(vector: u8, error_code: u32) -> u64 {
         VALID | ERROR_CODE_VALID | TYPE_EXCEPTION | (vector as u64) | ((error_code as u64) << 32)
+    }
+
+    /// Return the `event_inj` value that delivers an interrupted event again, or 0.
+    ///
+    /// An exit can interrupt event delivery, for example when the CPU pushes an
+    /// interrupt frame onto a copy-on-write stack page. `exit_int_info` then holds
+    /// the event, and the CPU does not retry it. Dropping an external interrupt also
+    /// leaves its vector in service in the local APIC, which blocks later interrupts.
+    /// `INT n`, `INT3`, and `INTO` need no injection: their instruction runs again.
+    pub const fn redeliver(exit_int_info: u64) -> u64 {
+        let event_type = exit_int_info & (7 << 8);
+        let vector = exit_int_info & 0xFF;
+        let software = event_type == TYPE_SOFTWARE
+            || (event_type == TYPE_EXCEPTION && (vector == 3 || vector == 4));
+        if (exit_int_info & VALID) == 0 || software {
+            0
+        } else {
+            exit_int_info
+        }
     }
 }
 
@@ -411,6 +466,15 @@ impl Iopm {
         self.bitmap.fill(0x00);
     }
 
+    /// Intercept every I/O port from `first` up.
+    pub fn intercept_from(&mut self, first: u16) {
+        for port in first..=u16::MAX {
+            self.set_intercept_port(port, true);
+        }
+        // Multi-byte accesses at 0xFFFF check the bits that follow the last port.
+        self.bitmap[8192] |= 0x07;
+    }
+
     /// Enable or disable interception for a single 16-bit I/O port.
     pub fn set_intercept_port(&mut self, port: u16, intercept: bool) {
         let byte_idx = (port as usize) / 8;
@@ -542,6 +606,8 @@ const _: () = {
     assert!(offset_of!(VmcbStateSaveArea, rsp) == 0x1D8);
     assert!(offset_of!(VmcbStateSaveArea, rax) == 0x1F8);
     assert!(offset_of!(VmcbStateSaveArea, star) == 0x200);
+    assert!(offset_of!(VmcbStateSaveArea, kernel_gs_base) == 0x220);
+    assert!(offset_of!(VmcbStateSaveArea, sysenter_eip) == 0x238);
     assert!(offset_of!(VmcbStateSaveArea, cr2) == 0x240);
     assert!(offset_of!(VmcbStateSaveArea, g_pat) == 0x268);
 

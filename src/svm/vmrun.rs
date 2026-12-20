@@ -113,7 +113,8 @@ svm_vmrun:
 //   rdx = guest_regs  (*mut GuestRegisters)
 //   rcx = guest_xsave (*mut XSaveArea, 64-byte aligned)
 //   r8  = host_xsave  (*mut XSaveArea, 64-byte aligned)
-//   r9  = flags (bit 0 = use_xsave, bit 1 = keep_gif_clear_on_return)
+//   r9  = flags (bit 0 = use_xsave, bit 1 = keep_gif_clear_on_return,
+//                bit 2 = host_intr_exits)
 .global svm_vmrun_xsave
 svm_vmrun_xsave:
     push rbp
@@ -138,6 +139,13 @@ svm_vmrun_xsave:
     push r9
 
     clgi
+
+    // With V_INTR_MASKING, VMRUN consults the HOST's RFLAGS.IF to decide whether a
+    // physical interrupt causes VMEXIT_INTR. GIF = 0 holds interrupts off here.
+    test r9, 4
+    jz .Lhost_if_ready
+    sti
+.Lhost_if_ready:
 
     // Save host FPU/SSE/AVX and load guest FPU/SSE/AVX before entering guest.
     test r9, 1
@@ -216,6 +224,12 @@ svm_vmrun_xsave:
 
     mov rax, [rsp + 32]
     vmload rax
+
+    // Drop host RFLAGS.IF again before GIF opens; the caller acknowledges IRQs.
+    test r9, 4
+    jz .Lhost_if_cleared
+    cli
+.Lhost_if_cleared:
 
     // In pass-through mode (bit 1 set), keep GIF=0 so host does not steal guest IRQs.
     test r9, 2
@@ -411,6 +425,10 @@ pub mod vmrun_flags {
     /// Leave `GIF = 0` on return from `svm_vmrun_xsave` (for pass-through mode
     /// where the guest owns all physical interrupts).
     pub const KEEP_GIF_CLEAR: u64 = 1 << 1;
+    /// Let physical interrupts cause `VMEXIT_INTR` while the guest runs.
+    /// Requires `V_INTR_MASKING` and the `INTR` intercept in the guest VMCB.
+    /// Returns with host `RFLAGS.IF = 0`.
+    pub const HOST_INTR_EXITS: u64 = 1 << 2;
 }
 
 unsafe extern "sysv64" {

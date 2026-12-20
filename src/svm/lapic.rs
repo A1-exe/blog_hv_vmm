@@ -5,7 +5,7 @@ use x86_64::registers::model_specific::Msr;
 
 use super::vmcb::{
     APIC_BASE_X2APIC, GuestRegisters, LAPIC_DEFAULT_BASE, LAPIC_ICR_HIGH_OFFSET,
-    LAPIC_ICR_LOW_OFFSET, MSR_APIC_BASE, MSR_X2APIC_ICR, Vmcb,
+    LAPIC_ICR_LOW_OFFSET, MSR_APIC_BASE, MSR_X2APIC_BASE, MSR_X2APIC_ICR, Vmcb,
 };
 
 /// Local APIC ICR delivery mode (`bits [10:8]`).
@@ -330,6 +330,93 @@ pub unsafe fn xapic_write(base: u64, offset: u64, val: u32) {
     unsafe { core::ptr::write_volatile((base + offset) as *mut u32, val) }
 }
 
+const LAPIC_LVT_TIMER_OFFSET: u64 = 0x320;
+const LAPIC_TIMER_INITIAL_OFFSET: u64 = 0x380;
+const LAPIC_TIMER_CURRENT_OFFSET: u64 = 0x390;
+/// `LVT Timer` bit that selects periodic mode.
+const LVT_TIMER_PERIODIC: u32 = 1 << 17;
+/// Read-only `LVT` bit: an interrupt waits for delivery.
+const LVT_DELIVERY_STATUS: u32 = 1 << 12;
+/// Shortest one-shot count a restore programs, so the guest can make progress first.
+const MIN_TIMER_COUNT: u32 = 10_000;
+
+/// Read a 32-bit local APIC register of the current core in either APIC mode.
+fn lapic_read(base: u64, offset: u64) -> u32 {
+    unsafe {
+        if host_is_x2apic() {
+            Msr::new(MSR_X2APIC_BASE + (offset >> 4) as u32).read() as u32
+        } else {
+            xapic_read(base, offset)
+        }
+    }
+}
+
+/// Write a 32-bit local APIC register of the current core in either APIC mode.
+fn lapic_write(base: u64, offset: u64, value: u32) {
+    unsafe {
+        if host_is_x2apic() {
+            Msr::new(MSR_X2APIC_BASE + (offset >> 4) as u32).write(value as u64);
+        } else {
+            xapic_write(base, offset, value);
+        }
+    }
+}
+
+/// The local APIC timer of the capturing core, saved with a live snapshot.
+///
+/// The hypervisor holds interrupts while the snapshot is active, so a timer that
+/// expires stays pending until the release. Only one case needs work: the guest
+/// programmed the timer again, and a restore made it forget that.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LapicTimerSnapshot {
+    initial: u32,
+    current: u32,
+    /// `LVT Timer` register: mode, mask, and vector.
+    lvt: u32,
+}
+
+impl LapicTimerSnapshot {
+    /// Save the timer of the current core's local APIC at `base`.
+    pub fn capture(base: u64) -> Self {
+        Self {
+            initial: lapic_read(base, LAPIC_TIMER_INITIAL_OFFSET),
+            current: lapic_read(base, LAPIC_TIMER_CURRENT_OFFSET),
+            lvt: lapic_read(base, LAPIC_LVT_TIMER_OFFSET) & !LVT_DELIVERY_STATUS,
+        }
+    }
+
+    /// Program the captured timer again if the guest has changed it since.
+    pub fn restore(&self, base: u64) {
+        if lapic_read(base, LAPIC_LVT_TIMER_OFFSET) & !LVT_DELIVERY_STATUS != self.lvt {
+            lapic_write(base, LAPIC_LVT_TIMER_OFFSET, self.lvt);
+        }
+        if lapic_read(base, LAPIC_TIMER_INITIAL_OFFSET) != self.initial {
+            lapic_write(base, LAPIC_TIMER_INITIAL_OFFSET, self.rearm_count());
+        }
+    }
+
+    fn rearm_count(&self) -> u32 {
+        if self.initial == 0 || self.lvt & LVT_TIMER_PERIODIC != 0 {
+            self.initial
+        } else {
+            self.current.max(MIN_TIMER_COUNT)
+        }
+    }
+}
+
+/// Wait until the local APIC accepts another interrupt command.
+///
+/// # Safety
+/// Same requirements as [`xapic_read`].
+unsafe fn wait_for_icr_idle(base: u64) {
+    for _ in 0..100_000 {
+        if (unsafe { xapic_read(base, LAPIC_ICR_LOW_OFFSET) } & (1 << 12)) == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+}
+
 /// Send a directed NMI IPI to a specific Local APIC ID from host mode
 /// (used to deliver virtual `INIT` to an already-virtualized AP without
 /// latching an un-clearable hardware `INIT` signal on AMD-V).
@@ -347,20 +434,19 @@ pub unsafe fn send_nmi_to_apic(dest_apic_id: u32) {
     } else {
         let base = host_lapic_base();
         unsafe {
-            for _ in 0..100_000 {
-                if (xapic_read(base, LAPIC_ICR_LOW_OFFSET) & (1 << 12)) == 0 {
-                    break;
-                }
-                core::hint::spin_loop();
-            }
+            wait_for_icr_idle(base);
+            // The guest may be between its own writes to the two ICR halves.
+            let guest_high = xapic_read(base, LAPIC_ICR_HIGH_OFFSET);
             xapic_write(base, LAPIC_ICR_HIGH_OFFSET, (dest_apic_id & 0xFF) << 24);
             xapic_write(base, LAPIC_ICR_LOW_OFFSET, ICR_NMI_DIRECT);
+            wait_for_icr_idle(base);
+            xapic_write(base, LAPIC_ICR_HIGH_OFFSET, guest_high);
         }
     }
 }
 
 /// Send an NMI IPI (`All Excluding Self`) from the host processor to pause
-/// sibling cores at `VMEXIT_NMI` during SMP snapshot rendezvous.
+/// sibling cores at `VMEXIT_NMI` when the hypervisor stops them for a snapshot.
 ///
 /// # Safety
 /// Host Local APIC must be enabled and (in xAPIC mode) identity-mapped.
@@ -375,12 +461,7 @@ pub unsafe fn send_nmi_all_excluding_self() {
         let base = host_lapic_base();
         unsafe {
             // Wait for any previous IPI delivery to settle (bit 12 = Delivery Status).
-            for _ in 0..100_000 {
-                if (xapic_read(base, LAPIC_ICR_LOW_OFFSET) & (1 << 12)) == 0 {
-                    break;
-                }
-                core::hint::spin_loop();
-            }
+            wait_for_icr_idle(base);
             xapic_write(base, LAPIC_ICR_HIGH_OFFSET, 0);
             xapic_write(base, LAPIC_ICR_LOW_OFFSET, ICR_NMI_OTHERS);
         }

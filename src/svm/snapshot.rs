@@ -120,11 +120,22 @@ impl From<PagingError> for SnapshotError {
     }
 }
 
+/// Pages that may stay writable from one fuzz run to the next. Every run of a target writes
+/// to much the same pages, and the CPU counts each guest page table it walks as written. To
+/// copy such a page back costs far less than another copy-on-write fault.
+const MAX_KEPT: usize = 128;
+/// Runs after which the kept pages start from nothing again. Without this, pages from one
+/// unusual run would cost time in every later run.
+const KEPT_RUNS: u64 = 256;
+
 /// Single-core NPT Copy-on-Write snapshot and reset engine.
 pub struct SnapshotEngine<const MAX_DIRTY: usize, const POOL_CAP: usize> {
     active: bool,
     fuzz_mode: bool,
     preserve_rax_on_restore: bool,
+    /// Leave pages writable across resets. Only a snapshot with private scratch frames
+    /// and fixed golden RAM allows this.
+    keep_pages: bool,
     saved_vmcb: Vmcb,
     saved_regs: GuestRegisters,
     saved_xsave: XSaveArea,
@@ -134,6 +145,9 @@ pub struct SnapshotEngine<const MAX_DIRTY: usize, const POOL_CAP: usize> {
     dirty: [DirtyPage; MAX_DIRTY],
     dirty_len: usize,
     scratch_pool: ScratchFramePool<POOL_CAP>,
+    /// First of `MAX_DIRTY` contiguous frames. Frame `i` holds the content that
+    /// `dirty[i]` had when the guest first wrote to it.
+    pristine_base: Option<PhysAddr>,
     stats: SnapshotStats,
 }
 
@@ -144,6 +158,7 @@ impl<const MAX_DIRTY: usize, const POOL_CAP: usize> SnapshotEngine<MAX_DIRTY, PO
             active: false,
             fuzz_mode: false,
             preserve_rax_on_restore: false,
+            keep_pages: false,
             // SAFETY: `Vmcb` is plain-old-data (`#[repr(C)]` integers/arrays).
             saved_vmcb: unsafe { core::mem::zeroed() },
             saved_regs: GuestRegisters::default(),
@@ -154,8 +169,21 @@ impl<const MAX_DIRTY: usize, const POOL_CAP: usize> SnapshotEngine<MAX_DIRTY, PO
             dirty: [DirtyPage::EMPTY; MAX_DIRTY],
             dirty_len: 0,
             scratch_pool,
+            pristine_base: None,
             stats: SnapshotStats::default(),
         }
+    }
+
+    /// Keep the original content of each dirty page in `MAX_DIRTY` frames at `base`.
+    ///
+    /// A live guest needs this. Devices keep writing to the original frames during a
+    /// snapshot, and a release must not overwrite their data with the guest's copy.
+    pub fn keep_pristine_copies(&mut self, base: PhysAddr) {
+        self.pristine_base = Some(base);
+    }
+
+    fn pristine_frame(&self, index: usize) -> Option<PhysAddr> {
+        self.pristine_base.map(|base| base + index as u64 * PAGE_SIZE_4K)
     }
 
     /// Initialize a `SnapshotEngine` in place at `dst` without creating large
@@ -210,9 +238,9 @@ impl<const MAX_DIRTY: usize, const POOL_CAP: usize> SnapshotEngine<MAX_DIRTY, PO
         current_tsc: u64,
         flush_by_asid: bool,
     ) -> Result<usize, SnapshotError> {
-        // If replacing an existing snapshot, return any scratch frames first.
-        if self.active && self.dirty_len > 0 {
-            self.discard_dirty_pages(mem, npt_root)?;
+        // The new snapshot replaces an active one, so keep the guest's current memory.
+        if self.active {
+            self.commit_dirty_pages(mem, npt_root)?;
         }
 
         // Write-protect every present leaf in the guest's NPT.
@@ -230,9 +258,16 @@ impl<const MAX_DIRTY: usize, const POOL_CAP: usize> SnapshotEngine<MAX_DIRTY, PO
         self.saved_tsc_offset = vmcb.control.tsc_offset;
         self.saved_intercept_misc1 = vmcb.control.intercept_misc1;
         self.active = true;
+        // `enable_fuzz_isolation` turns it on again for a fuzz snapshot.
+        self.fuzz_mode = false;
         self.preserve_rax_on_restore = false;
-        self.stats.captures += 1;
-        self.stats.protected_leaves = protected;
+        self.keep_pages = false;
+        // Guests read the reset count from RAX, so it restarts with each snapshot.
+        self.stats = SnapshotStats {
+            captures: self.stats.captures + 1,
+            protected_leaves: protected,
+            ..SnapshotStats::default()
+        };
 
         Ok(protected)
     }
@@ -266,6 +301,7 @@ impl<const MAX_DIRTY: usize, const POOL_CAP: usize> SnapshotEngine<MAX_DIRTY, PO
         self.active = true;
         self.fuzz_mode = true;
         self.preserve_rax_on_restore = true;
+        self.keep_pages = true;
         self.dirty_len = 0;
         self.stats.captures += 1;
         self.stats.protected_leaves = protected_leaves;
@@ -334,8 +370,15 @@ impl<const MAX_DIRTY: usize, const POOL_CAP: usize> SnapshotEngine<MAX_DIRTY, PO
 
         // Copy the 4 KiB golden page into the scratch frame before exposing it.
         // SAFETY: Both frames are valid 4 KiB physical pages and distinct.
+        // Both copies must come from one read, because a device may write in between.
         unsafe {
-            copy_frame(mem, scratch_hpa, original_hpa);
+            match self.pristine_frame(self.dirty_len) {
+                Some(pristine) => {
+                    copy_frame(mem, pristine, original_hpa);
+                    copy_frame(mem, scratch_hpa, pristine);
+                }
+                None => copy_frame(mem, scratch_hpa, original_hpa),
+            }
         }
 
         // Split any enclosing 1 GiB / 2 MiB huge page and remap this single 4 KiB
@@ -458,13 +501,22 @@ impl<const MAX_DIRTY: usize, const POOL_CAP: usize> SnapshotEngine<MAX_DIRTY, PO
             return Err(SnapshotError::NoActiveSnapshot);
         }
 
-        // Revert every dirty 4 KiB entry back to `(original_hpa, read-only)`.
-        for i in 0..self.dirty_len {
+        let keep = if self.keep_pages && (self.stats.resets + 1) % KEPT_RUNS != 0 {
+            self.dirty_len.min(MAX_KEPT)
+        } else {
+            0
+        };
+        for entry in &self.dirty[..keep] {
+            // SAFETY: both are valid, distinct frames, and the guest does not run.
+            unsafe { copy_frame(mem, entry.scratch_hpa, entry.original_hpa) };
+        }
+        // Revert every other dirty 4 KiB entry back to `(original_hpa, read-only)`.
+        for i in keep..self.dirty_len {
             let entry = self.dirty[i];
             restore_ro_4k_entry(mem, npt_root, entry.gpa, entry.original_hpa)?;
             let _ = self.scratch_pool.push(entry.scratch_hpa);
         }
-        self.dirty_len = 0;
+        self.dirty_len = keep;
 
         // Restore CPU + VMCB + FPU/SSE/AVX state.
         *vmcb = self.saved_vmcb;
@@ -486,6 +538,14 @@ impl<const MAX_DIRTY: usize, const POOL_CAP: usize> SnapshotEngine<MAX_DIRTY, PO
         }
 
         Ok(self.stats.resets)
+    }
+
+    /// Count the pages that a reset left writable and that differ from golden RAM. Call
+    /// this between two runs. Anything but 0 means that a run can see an earlier one.
+    pub fn stale_pages(&self, mem: &impl PhysMemory) -> usize {
+        let frame = |pa| unsafe { crate::utils::phys_as_ref::<[u64; 512]>(mem, pa) };
+        let pages = self.dirty_pages().iter();
+        pages.filter(|page| frame(page.scratch_hpa) != frame(page.original_hpa)).count()
     }
 
     /// Release snapshot mode and restore normal writable permissions on the
@@ -518,10 +578,15 @@ impl<const MAX_DIRTY: usize, const POOL_CAP: usize> SnapshotEngine<MAX_DIRTY, PO
     ) -> Result<(), SnapshotError> {
         for i in 0..self.dirty_len {
             let entry = self.dirty[i];
-            // Copy live CoW scratch contents back into the original frame before
-            // restoring the identity mapping and reclaiming the scratch frame.
+            // Copy the guest's changes back into the original frame before restoring
+            // the identity mapping and reclaiming the scratch frame.
             unsafe {
-                copy_frame(mem, entry.original_hpa, entry.scratch_hpa);
+                match self.pristine_frame(i) {
+                    Some(pristine) => {
+                        merge_changes(mem, entry.original_hpa, pristine, entry.scratch_hpa)
+                    }
+                    None => copy_frame(mem, entry.original_hpa, entry.scratch_hpa),
+                }
             }
             restore_ro_4k_entry(mem, npt_root, entry.gpa, entry.original_hpa)?;
             let _ = self.scratch_pool.push(entry.scratch_hpa);
@@ -529,19 +594,23 @@ impl<const MAX_DIRTY: usize, const POOL_CAP: usize> SnapshotEngine<MAX_DIRTY, PO
         self.dirty_len = 0;
         Ok(())
     }
+}
 
-    fn discard_dirty_pages(
-        &mut self,
-        mem: &impl PhysMemory,
-        npt_root: PhysAddr,
-    ) -> Result<(), SnapshotError> {
-        for i in 0..self.dirty_len {
-            let entry = self.dirty[i];
-            restore_ro_4k_entry(mem, npt_root, entry.gpa, entry.original_hpa)?;
-            let _ = self.scratch_pool.push(entry.scratch_hpa);
+/// Write to `target` the bytes that differ between `before` and `after`.
+///
+/// # Safety
+/// All three must be distinct, valid 4 KiB frames.
+unsafe fn merge_changes(mem: &impl PhysMemory, target: PhysAddr, before: PhysAddr, after: PhysAddr) {
+    let frame = |pa| mem.phys_to_virt(pa).as_mut_ptr::<u8>();
+    let (target, before, after) = (frame(target), frame(before), frame(after));
+    for i in 0..PAGE_SIZE_4K as usize {
+        unsafe {
+            let byte = after.add(i).read();
+            if byte != before.add(i).read() {
+                // A device may write to the neighbouring bytes at the same time.
+                target.add(i).write_volatile(byte);
+            }
         }
-        self.dirty_len = 0;
-        Ok(())
     }
 }
 
@@ -665,6 +734,34 @@ mod tests {
         fn phys_to_virt(&self, phys: PhysAddr) -> VirtAddr {
             VirtAddr::new(self.ram.0.as_ptr() as u64 + phys.as_u64())
         }
+    }
+
+    #[test]
+    fn release_keeps_what_a_device_wrote_during_the_snapshot() {
+        let mut mem = MockPhysMemory::new();
+        let npt = mem.allocate_zeroed_frame().unwrap();
+        let page = mem.allocate_zeroed_frame().unwrap();
+        // The mock hands out consecutive frames.
+        let frames: [PhysAddr; 8] = core::array::from_fn(|_| mem.allocate_zeroed_frame().unwrap());
+        let (scratch, pristine) = (frames[0], frames[4]);
+        let flags = super::super::paging::NPT_RW_FLAGS;
+        map_4k(&mut mem, npt, page.as_u64(), page, flags, flags, |_| {}).unwrap();
+
+        let pool = ScratchFramePool::<4>::from_contiguous(scratch, 4);
+        let mut engine = SnapshotEngine::<4, 4>::new(pool);
+        engine.keep_pristine_copies(pristine);
+        let mut vmcb: Vmcb = unsafe { core::mem::zeroed() };
+        let (regs, xsave) = (GuestRegisters::default(), XSaveArea::new_initial());
+        engine.capture(&mut vmcb, &regs, &xsave, npt, &mem, 0, true).unwrap();
+
+        let copy = engine.ensure_cow_writable(&mut mem, npt, page.as_u64()).unwrap();
+        unsafe {
+            phys_as_mut::<[u8; 4096]>(&mem, copy)[10] = 1; // the guest
+            phys_as_mut::<[u8; 4096]>(&mem, page)[11] = 2; // a device
+        }
+        engine.release(&mut vmcb, npt, &mem, true).unwrap();
+        let bytes = unsafe { phys_as_ref::<[u8; 4096]>(&mem, page) };
+        assert_eq!(bytes[9..13], [0, 1, 2, 0]);
     }
 
     #[test]
@@ -796,6 +893,46 @@ mod tests {
         assert_eq!(engine.scratch_available(), 16);
         let committed = unsafe { phys_as_ref::<[u8; 4096]>(&mem, golden_page) };
         assert_eq!(&committed[100..108], b"COMMIT!!");
+    }
+
+    #[test]
+    fn fuzz_resets_keep_busy_pages_mapped_with_golden_content() {
+        let mut mem = MockPhysMemory::new();
+        let npt = mem.allocate_zeroed_frame().unwrap();
+        let golden: [PhysAddr; 2] = core::array::from_fn(|_| mem.allocate_zeroed_frame().unwrap());
+        for page in golden {
+            unsafe { phys_as_mut::<[u8; 4096]>(&mem, page).fill(7) };
+            map_4k(&mut mem, npt, page.as_u64(), page, NPT_RO_FLAGS, NPT_RW_FLAGS, |_| {}).unwrap();
+        }
+        let pool = ScratchFramePool::<4>::preallocate(&mut mem, 4).unwrap();
+        let mut engine = SnapshotEngine::<4, 4>::new(pool);
+        let mut vmcb: Vmcb = unsafe { core::mem::zeroed() };
+        let (mut regs, mut xsave) = (GuestRegisters::default(), XSaveArea::new_initial());
+        engine.arm_static(&mut vmcb, &regs, &xsave, PhysAddr::zero(), 2, 0, true);
+
+        for run in 1..=2 * KEPT_RUNS {
+            // Only the first run touches the second page.
+            for page in golden.iter().take(if run == 1 { 2 } else { 1 }) {
+                let copy = engine.ensure_cow_writable(&mut mem, npt, page.as_u64()).unwrap();
+                let bytes = unsafe { phys_as_mut::<[u8; 4096]>(&mem, copy) };
+                assert!(copy != *page && bytes.iter().all(|b| *b == 7), "run {run}");
+                bytes[(run % 4096) as usize] = 9;
+                assert_eq!(engine.stale_pages(&mem), 1 + usize::from(*page == golden[1]));
+            }
+            engine.restore(&mut vmcb, &mut regs, &mut xsave, npt, &mem, 0, true).unwrap();
+            assert_eq!(engine.stale_pages(&mem), 0);
+            let kept = match run {
+                _ if run % KEPT_RUNS == 0 => 0,
+                _ if run < KEPT_RUNS => 2,
+                _ => 1,
+            };
+            assert_eq!((engine.dirty_count(), engine.scratch_available()), (kept, 4 - kept));
+        }
+        assert_eq!(engine.stats().cow_faults, 3);
+        for page in golden {
+            assert_eq!(lookup_page(&mem, npt, page.as_u64()).unwrap().phys_addr, page);
+            assert!(unsafe { phys_as_ref::<[u8; 4096]>(&mem, page) }.iter().all(|b| *b == 7));
+        }
     }
 
     #[test]

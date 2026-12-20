@@ -4,14 +4,16 @@
 
 use core::arch::{asm, global_asm};
 
-use x86_64::PhysAddr;
+use x86_64::{PhysAddr, registers::control::Cr4Flags};
 
 use super::paging::{
     PTE_PRESENT, PTE_WRITABLE, PagingError, identity_map_range,
 };
 use super::vmcb::{
-    DEFAULT_G_PAT, GuestRegisters, MSR_EFER, MSR_PAT, MSR_X2APIC_ICR, Msrpm, Vmcb, VmcbSeg,
-    efer_bits, event_inj, intercept1, intercept2,
+    DEFAULT_G_PAT, GuestRegisters, MSR_CSTAR, MSR_EFER, MSR_FLUSH_CMD, MSR_FS_BASE, MSR_GS_BASE,
+    MSR_KERNEL_GS_BASE, MSR_LSTAR, MSR_PAT, MSR_PRED_CMD, MSR_SFMASK, MSR_SPEC_CTRL, MSR_STAR,
+    MSR_SYSENTER_CS, MSR_SYSENTER_EIP, MSR_SYSENTER_ESP, MSR_TSC, MSR_TSC_AUX, MSR_X2APIC_ICR,
+    Msrpm, Vmcb, VmcbSeg, efer_bits, event_inj, intercept1, intercept2,
 };
 use super::vmrun::DescriptorTablePtr;
 use crate::utils::{PhysMemory, phys_as_mut};
@@ -22,6 +24,15 @@ pub const CPUID_EXT_ECX_SVM: u32 = 1 << 2;
 
 /// `CPUID Fn0000_0001_ECX` bit 31 (Hypervisor Present).
 pub const CPUID_STD_ECX_HYPERVISOR: u32 = 1 << 31;
+
+/// `CPUID Fn0000_0001_ECX[24]`: the local APIC timer supports TSC-deadline mode.
+pub const CPUID_STD_ECX_TSC_DEADLINE: u32 = 1 << 24;
+/// CPUID bit that mirrors `CR4.OSXSAVE`. Programs use AVX only if it is set.
+const CPUID_STD_ECX_OSXSAVE: u32 = 1 << 27;
+/// CPUID leaf 7 bit that mirrors `CR4.PKE`.
+const CPUID_LEAF7_ECX_OSPKE: u32 = 1 << 4;
+/// `MONITORX` and `MWAITX`.
+const CPUID_EXT_ECX_MWAITX: u32 = 1 << 29;
 
 /// `CR4.OSFXSR` (bit 9) and `CR4.OSXSAVE` (bit 18).
 pub const CR4_OSFXSR: u64 = 1 << 9;
@@ -38,6 +49,15 @@ pub struct CpuidFilter {
     /// Clear `CPUID Fn0000_0001_ECX[31]` (Hypervisor Present bit).
     /// Useful when running under QEMU/VMware to appear as bare metal.
     pub hide_hypervisor_bit: bool,
+    /// Clear `CPUID Fn0000_0001_ECX[24]` (TSC-deadline timer). The hardware compares
+    /// a deadline with the host TSC and ignores `tsc_offset`. After a snapshot
+    /// restore turns the guest TSC back, every deadline the guest sets has already
+    /// passed, and timer interrupts flood the guest. Without this bit, guests use
+    /// the countdown timer, which snapshots save and restore.
+    pub hide_tsc_deadline: bool,
+    /// Clear `CPUID Fn8000_0001_ECX[29]` (`MWAITX`). Linux uses it for short delays,
+    /// and a live snapshot ends when the guest waits for an event.
+    pub hide_mwaitx: bool,
 }
 
 impl Default for CpuidFilter {
@@ -45,8 +65,22 @@ impl Default for CpuidFilter {
         Self {
             hide_svm: true,
             hide_hypervisor_bit: true,
+            hide_tsc_deadline: true,
+            hide_mwaitx: true,
         }
     }
+}
+
+/// Set the `ecx` bits that mirror the guest's `CR4`. The host executes `CPUID` for the
+/// guest, so the raw result reflects the host's `CR4` instead.
+fn mirror_guest_cr4(leaf: u32, subleaf: u32, ecx: u32, cr4: u64) -> u32 {
+    let cr4 = Cr4Flags::from_bits_retain(cr4);
+    let (bit, set) = match (leaf, subleaf) {
+        (1, _) => (CPUID_STD_ECX_OSXSAVE, cr4.contains(Cr4Flags::OSXSAVE)),
+        (7, 0) => (CPUID_LEAF7_ECX_OSPKE, cr4.contains(Cr4Flags::PROTECTION_KEY_USER)),
+        _ => return ecx,
+    };
+    if set { ecx | bit } else { ecx & !bit }
 }
 
 /// Filter a raw `(eax, ebx, ecx, edx)` host `CPUID` tuple according to `filter`.
@@ -63,6 +97,9 @@ pub fn filter_cpuid_result(
     if leaf == 0x8000_0001 && filter.hide_svm {
         ecx &= !CPUID_EXT_ECX_SVM;
     }
+    if leaf == 0x8000_0001 && filter.hide_mwaitx {
+        ecx &= !CPUID_EXT_ECX_MWAITX;
+    }
     if leaf == 0x8000_000A && filter.hide_svm {
         // Hide SVM revision & feature leaf when SVM is masked off.
         eax = 0;
@@ -72,6 +109,9 @@ pub fn filter_cpuid_result(
     }
     if leaf == 0x0000_0001 && filter.hide_hypervisor_bit {
         ecx &= !CPUID_STD_ECX_HYPERVISOR;
+    }
+    if leaf == 0x0000_0001 && filter.hide_tsc_deadline {
+        ecx &= !CPUID_STD_ECX_TSC_DEADLINE;
     }
     if (0x4000_0000..=0x4000_FFFF).contains(&leaf) && filter.hide_hypervisor_bit {
         // Hide outer hypervisor paravirt leaves (KVM, Hyper-V, VMware) so guest OSes
@@ -96,6 +136,7 @@ pub fn handle_passthrough_cpuid(
     let raw = core::arch::x86_64::__cpuid_count(leaf, subleaf);
     let (eax, ebx, ecx, edx) =
         filter_cpuid_result(leaf, subleaf, raw.eax, raw.ebx, raw.ecx, raw.edx, filter);
+    let ecx = mirror_guest_cr4(leaf, subleaf, ecx, vmcb.save.cr4);
 
     vmcb.save.rax = eax as u64;
     regs.rbx = ebx as u64;
@@ -154,6 +195,75 @@ pub fn handle_efer_msr_exit(
         }
         vmcb.save.efer = new_efer;
         MsrExitResult::Handled
+    }
+}
+
+/// MSRs that `VMRUN`/`VMLOAD`/`VMSAVE` switch with the VMCB, so a fuzz reset
+/// restores them. `PAT` is absent on purpose: bare metal redirects it to `G_PAT`,
+/// but KVM shares one `PAT` between a nested guest and its hypervisor.
+const VMCB_BACKED_MSRS: [u32; 10] = [
+    MSR_STAR,
+    MSR_LSTAR,
+    MSR_CSTAR,
+    MSR_SFMASK,
+    MSR_FS_BASE,
+    MSR_GS_BASE,
+    MSR_KERNEL_GS_BASE,
+    MSR_SYSENTER_CS,
+    MSR_SYSENTER_ESP,
+    MSR_SYSENTER_EIP,
+];
+
+/// Configure an `MSRPM` for isolated fuzzing: intercept every MSR except those
+/// the VMCB switches. Any other write would change real hardware state that no
+/// snapshot reset restores.
+pub fn init_fuzz_msrpm(msrpm: &mut Msrpm) {
+    msrpm.bitmap.fill(0xFF);
+    for msr in VMCB_BACKED_MSRS {
+        msrpm.set_intercept(msr, false, false);
+    }
+    // Hardware applies `tsc_offset` to TSC reads, and each worker loads the
+    // captured `TSC_AUX`. Writes to either stay intercepted.
+    msrpm.set_intercept(MSR_TSC, false, true);
+    msrpm.set_intercept(MSR_TSC_AUX, false, true);
+}
+
+/// Handle `VMEXIT_MSR` during isolated fuzzing.
+///
+/// Emulates `EFER` and `PAT` in the VMCB and absorbs speculation-control MSRs, which do not affect
+/// architectural results. The caller must abandon the run on `Unhandled`.
+pub fn handle_fuzz_msr_exit(
+    vmcb: &mut Vmcb,
+    regs: &mut GuestRegisters,
+    is_write: bool,
+) -> MsrExitResult {
+    match regs.rcx as u32 {
+        MSR_SPEC_CTRL | MSR_PRED_CMD | MSR_FLUSH_CMD => {
+            if !is_write {
+                vmcb.save.rax = 0;
+                regs.rdx = 0;
+            }
+            MsrExitResult::Handled
+        }
+        MSR_PAT if is_write => {
+            let value = ((regs.rdx & 0xFFFF_FFFF) << 32) | (vmcb.save.rax & 0xFFFF_FFFF);
+            // Memory types 2, 3, and anything above 7 are reserved.
+            if value.to_le_bytes().iter().any(|t| matches!(t, 2 | 3 | 8..)) {
+                vmcb.control.event_inj = event_inj::VALID
+                    | event_inj::ERROR_CODE_VALID
+                    | event_inj::TYPE_EXCEPTION
+                    | 13;
+                return MsrExitResult::InjectedGp;
+            }
+            vmcb.save.g_pat = value;
+            MsrExitResult::Handled
+        }
+        MSR_PAT => {
+            vmcb.save.rax = vmcb.save.g_pat & 0xFFFF_FFFF;
+            regs.rdx = vmcb.save.g_pat >> 32;
+            MsrExitResult::Handled
+        }
+        _ => handle_efer_msr_exit(vmcb, regs, is_write),
     }
 }
 
@@ -442,7 +552,7 @@ pub fn init_real_mode_ap_vmcb(
     iopm_pa: Option<PhysAddr>,
     npt_pml4_pa: Option<PhysAddr>,
 ) {
-    // Control Area: pass-through + NMI (for SMP snapshot rendezvous) + INIT
+    // Control Area: pass-through + NMI (to stop other CPUs for a snapshot) + INIT
     vmcb.control.intercept_cr_read = 0;
     vmcb.control.intercept_cr_write = 0;
     vmcb.control.intercept_dr_read = 0;
@@ -643,21 +753,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cpuid_filter_masks_svm_and_optionally_hypervisor_bit() {
+    fn cpuid_mirrors_the_guest_cr4() {
+        let avx = Cr4Flags::OSXSAVE.bits();
+        assert_eq!(mirror_guest_cr4(1, 0, 0, avx), CPUID_STD_ECX_OSXSAVE);
+        assert_eq!(mirror_guest_cr4(1, 0, u32::MAX, 0), !CPUID_STD_ECX_OSXSAVE);
+        let keys = Cr4Flags::PROTECTION_KEY_USER.bits();
+        assert_eq!(mirror_guest_cr4(7, 0, 0, keys), CPUID_LEAF7_ECX_OSPKE);
+        assert_eq!(mirror_guest_cr4(7, 1, 5, 0), 5);
+    }
+
+    #[test]
+    fn cpuid_filter_masks_svm_hypervisor_and_tsc_deadline_bits() {
         let filter = CpuidFilter {
             hide_svm: true,
             hide_hypervisor_bit: true,
+            hide_tsc_deadline: true,
+            hide_mwaitx: true,
         };
 
         let (_, _, ecx, _) = filter_cpuid_result(0x8000_0001, 0, 1, 2, 0xFFFF_FFFF, 4, filter);
-        assert_eq!(ecx & CPUID_EXT_ECX_SVM, 0);
-        assert_ne!(ecx & !CPUID_EXT_ECX_SVM, 0);
+        assert_eq!(ecx, !(CPUID_EXT_ECX_SVM | CPUID_EXT_ECX_MWAITX));
 
         let (a, b, c, d) = filter_cpuid_result(0x8000_000A, 0, 1, 64, 0, 0xFF, filter);
         assert_eq!((a, b, c, d), (0, 0, 0, 0));
 
         let (_, _, ecx1, _) = filter_cpuid_result(0x0000_0001, 0, 0, 0, 0xFFFF_FFFF, 0, filter);
-        assert_eq!(ecx1 & CPUID_STD_ECX_HYPERVISOR, 0);
+        assert_eq!(ecx1, !(CPUID_STD_ECX_HYPERVISOR | CPUID_STD_ECX_TSC_DEADLINE));
+    }
+
+    #[test]
+    fn redeliver_skips_software_events() {
+        let timer = event_inj::VALID | 0xEC;
+        assert_eq!(event_inj::redeliver(timer), timer);
+        assert_eq!(event_inj::redeliver(event_inj::NMI), event_inj::NMI);
+        let page_fault = event_inj::exception_with_error(14, 2);
+        assert_eq!(event_inj::redeliver(page_fault), page_fault);
+        assert_eq!(event_inj::redeliver(0xEC), 0);
+        assert_eq!(event_inj::redeliver(event_inj::exception(3)), 0);
+        assert_eq!(event_inj::redeliver(event_inj::VALID | event_inj::TYPE_SOFTWARE | 0x80), 0);
+    }
+
+    #[test]
+    fn fuzz_msrpm_passes_only_vmcb_backed_msrs() {
+        let mut msrpm = Msrpm::new_passthrough();
+        init_fuzz_msrpm(&mut msrpm);
+        for msr in VMCB_BACKED_MSRS {
+            assert_eq!(msrpm.get_intercept(msr), Some((false, false)), "{msr:#x}");
+        }
+        assert_eq!(msrpm.get_intercept(MSR_TSC), Some((false, true)));
+        assert_eq!(msrpm.get_intercept(MSR_TSC_AUX), Some((false, true)));
+        // EFER, APIC_BASE, DEBUGCTL, an MTRR, and VM_HSAVE_PA must all exit.
+        for msr in [MSR_EFER, MSR_PAT, 0x1B, 0x1D9, 0x200, 0xC001_0117] {
+            assert_eq!(msrpm.get_intercept(msr), Some((true, true)), "{msr:#x}");
+        }
     }
 
     #[test]
